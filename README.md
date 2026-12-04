@@ -19,7 +19,7 @@ in your binary. Check: `samples/feedback-only` links only `feedback`; its releas
 `/ic/v1/ping` or `/ic/v1/crash` string and no `usage` or `crash` symbol.
 
 ```toml
-indiecrumb = { git = "https://github.com/samhqapp/indiecrumb-rs", tag = "v0.3.1", features = ["feedback", "ureq"] }
+indiecrumb = { git = "https://github.com/samhqapp/indiecrumb-rs", tag = "v0.3.2", features = ["feedback", "ureq"] }
 ```
 
 Leave `ureq` off to pass your own HTTP client: implement `Transport::post` (one blocking POST).
@@ -111,6 +111,7 @@ memory only), a hostname, a user name, or a file path. Crash text has the home f
 | `uses` | uses counted with `record_use` since the last ping, capped at 1023 |
 | `pro` | the paid tier, `true` or `false` |
 | `counters` | `{name: n}` from `add_counter` since the last ping, at most 16 names; the server drops names the project did not define |
+| `prev` | only when the app updated since today's ping: the version of that ping. The app pings again right away, so the server moves today's count from `prev` to `version` (same `d`, `m` is `0`); at most once per version change |
 | `channel` | `production` (default), `beta` or `internal`, set with `Client::set_channel(usage::Channel::Beta)`. The server stores anything else as `production`. |
 
 The server stores only daily totals per app, version, OS, arch and channel.

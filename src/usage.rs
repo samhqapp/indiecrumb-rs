@@ -14,6 +14,8 @@ pub(crate) struct Counts {
     /// UTC day number (days since 1970) and month number (year * 12 + month) of the last accepted ping.
     last_day: Option<u64>,
     last_month: Option<u64>,
+    /// App version of the last accepted ping; a different version the same day sends a move ping.
+    last_version: Option<String>,
     uses: u64,
     counters: BTreeMap<String, u64>,
 }
@@ -58,8 +60,9 @@ impl Client {
         });
     }
 
-    /// Sends the ping when none went today (UTC). Returns `None` when it is not due. A failed ping keeps
-    /// its counts for the next try; it is never queued, so a late ping can't count for the wrong day.
+    /// Sends the ping when none went today (UTC), or a move ping (`prev`) when the app updated since
+    /// today's ping. Returns `None` when it is not due. A failed ping keeps its counts for the next try;
+    /// it is never queued, so a late ping can't count for the wrong day.
     pub fn ping_if_due(&self, pro: bool) -> Option<Delivery> {
         self.ping_at(crate::now(), pro)
     }
@@ -71,10 +74,11 @@ impl Client {
         let (day, month) = (now / 86400, month_number(now / 86400));
         let (body, counters) = {
             let c = self.usage.lock().unwrap();
-            if c.last_day == Some(day) {
+            let prev = c.last_version.clone().filter(|v| c.last_day == Some(day) && *v != self.version);
+            if c.last_day == Some(day) && prev.is_none() {
                 return None;
             }
-            let body = serde_json::json!({
+            let mut body = serde_json::json!({
                 "version": self.version,
                 "build": self.build,
                 "os": crate::os_name(),
@@ -87,6 +91,10 @@ impl Client {
                 "counters": c.counters,
                 "channel": self.channel.lock().unwrap().as_str(),
             });
+            if let Some(p) = prev {
+                body["prev"] = p.into();
+                body["m"] = 0.into();
+            }
             (serde_json::to_vec(&body).unwrap(), c.counters.clone())
         };
         let res = self.send_now(ROUTE, &body, true);
@@ -94,6 +102,7 @@ impl Client {
             self.change_counts(|c| {
                 c.last_day = Some(day);
                 c.last_month = Some(month);
+                c.last_version = Some(self.version.clone());
                 c.uses = 0;
                 for (k, v) in &counters {
                     let left = c.counters.get(k).copied().unwrap_or(0).saturating_sub(*v);
@@ -175,6 +184,42 @@ mod tests {
         assert_eq!(c.ping_at(day + 2 * 86400, false), Some(Delivery::Sent));
         let v: serde_json::Value = serde_json::from_slice(&m.sent.lock().unwrap()[2].2).unwrap();
         assert_eq!(v["channel"], "beta");
+    }
+
+    #[test]
+    fn update_same_day_sends_one_move_ping() {
+        let m = Mock::default();
+        let dir = tempdir("pingmove");
+        let day = 20_415 * 86400 + 3600;
+        assert_eq!(client(&dir, &m).ping_at(day, false), Some(Delivery::Sent));
+        let new = |dir: &std::path::Path| {
+            Client::new(crate::Config {
+                endpoint: "https://x.test/".into(),
+                key: "ic_pub_test".into(),
+                version: "1.2.4".into(),
+                build: "46".into(),
+                dir: dir.to_path_buf(),
+                enabled: true,
+                transport: Box::new(m.clone()),
+            })
+            .unwrap()
+        };
+        let c = new(&dir);
+        c.record_use();
+        assert_eq!(c.ping_at(day + 60, false), Some(Delivery::Sent));
+        assert_eq!(c.ping_at(day + 120, false), None);
+        let sent = m.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        let v: serde_json::Value = serde_json::from_slice(&sent[0].2).unwrap();
+        assert!(v.get("prev").is_none());
+        let v: serde_json::Value = serde_json::from_slice(&sent[1].2).unwrap();
+        assert_eq!((v["prev"].as_str(), v["version"].as_str()), (Some("1.2.3"), Some("1.2.4")));
+        assert_eq!((v["d"].as_u64(), v["m"].as_u64(), v["uses"].as_u64()), (Some(1), Some(0), Some(1)));
+        drop(sent);
+        // State from an older SDK (no last_version) on the same day: nothing until tomorrow.
+        std::fs::write(dir.join("usage.json"), format!(r#"{{"last_day":{},"last_month":1,"uses":0,"counters":{{}}}}"#, day / 86400)).unwrap();
+        assert_eq!(new(&dir).ping_at(day + 180, false), None);
+        assert_eq!(m.sent.lock().unwrap().len(), 2);
     }
 
     #[test]
