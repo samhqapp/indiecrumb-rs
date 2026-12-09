@@ -23,8 +23,10 @@ pub struct Frame {
     pub image: String,
     /// `0x`-hex offset from the binary's load address.
     pub offset: String,
-    /// The binary's Mach-O UUID (macOS), such as `8C4E2A10-1B2C-3D4E-5F60-718293A4B5C6`: the server finds
-    /// the release's symbol table by it. Empty elsewhere.
+    /// The binary's id, such as `8C4E2A10-1B2C-3D4E-5F60-718293A4B5C6`: the server finds the release's
+    /// symbol table by it. macOS: the Mach-O UUID. Linux: the first 16 bytes of the GNU build id, first
+    /// three fields byte-swapped (the Breakpad and Sentry rule). Windows: the PDB GUID of the CodeView
+    /// record, without the PDB age. Empty when the binary has none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub debug_id: String,
     /// The nearest symbol the loader knows (dladdr), Rust names demangled. A stripped binary exports
@@ -138,8 +140,9 @@ static PANIC_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 /// the OS crash dialog never shows (our prompt on the next launch replaces it). An unwinding panic
 /// still ends the way it always did; a panic that aborts arrives here as SIGABRT.
 // shortcut: a crash the handler never sees still goes to the OS crash reporter (a stack overflow on a
-// thread C or Objective-C code made, with no alternate signal stack; a kill by the OS); add a Mach
-// exception port if those show up.
+// thread C or Objective-C code made, with no alternate signal stack; any stack overflow on Linux; a
+// kill by the OS); add a Mach exception port (macOS) or a per-thread 64 KB alternate stack (Linux) if
+// those show up.
 #[cfg(unix)]
 mod fatal {
     use super::*;
@@ -183,7 +186,9 @@ mod fatal {
             }
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = handler as *const () as usize;
-            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            // Linux: std's alternate stacks are SIGSTKSZ (8 KB), too small for the unwinder, so the
+            // handler runs on the thread's own stack there (a stack overflow then dies by the signal).
+            sa.sa_flags = libc::SA_SIGINFO | if cfg!(target_os = "linux") { 0 } else { libc::SA_ONSTACK };
             libc::sigemptyset(&mut sa.sa_mask);
             for (sig, _) in SIGNALS {
                 libc::sigaction(sig, &sa, std::ptr::null_mut());
@@ -305,13 +310,45 @@ fn frames(fault: Option<usize>) -> Vec<Frame> {
         ips.drain(..i);
         ips[0].0 = pc;
     }
-    ips.iter().take(MAX_FRAMES).map(|&(ip, base)| frame(ip, base)).collect()
+    let mut ids = vec![];
+    ips.iter().take(MAX_FRAMES).map(|&(ip, base)| frame(ip, base, &mut ids)).collect()
+}
+
+/// Each image's id is read once per report: `ids` holds (image base, id).
+#[allow(dead_code)]
+fn image_id_once(ids: &mut Vec<(usize, String)>, base: *const u8) -> String {
+    if let Some((_, id)) = ids.iter().find(|(b, _)| *b == base as usize) {
+        return id.clone();
+    }
+    let id = image_id(base);
+    ids.push((base as usize, id.clone()));
+    id
+}
+
+/// `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX` from 16 bytes, in order.
+#[allow(dead_code)]
+fn uuid_text(u: &[u8; 16]) -> String {
+    let hex: String = u.iter().map(|b| format!("{b:02X}")).collect();
+    format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..])
+}
+
+/// A GUID stored little-endian (Windows), or a GNU build id read as one (Breakpad and Sentry: the first
+/// 16 bytes, zero-padded, with the first three fields byte-swapped).
+#[allow(dead_code)]
+fn le_guid_text(b: &[u8]) -> String {
+    let mut g = [0u8; 16];
+    let n = b.len().min(16);
+    g[..n].copy_from_slice(&b[..n]);
+    g[..4].reverse();
+    g[4..6].reverse();
+    g[6..8].reverse();
+    uuid_text(&g)
 }
 
 /// The UUID in a loaded Mach-O image's LC_UUID load command, as `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`.
 /// Only plain reads of memory the loader already mapped: no lock, no system call.
 #[cfg(target_os = "macos")]
-fn macho_uuid(header: *const u8) -> String {
+fn image_id(header: *const u8) -> String {
     const MH_MAGIC_64: u32 = 0xfeed_facf;
     const LC_UUID: u32 = 0x1b;
     let read = |p: *const u8| unsafe { (p as *const u32).read_unaligned() };
@@ -330,9 +367,7 @@ fn macho_uuid(header: *const u8) -> String {
                 break;
             }
             if read(cmd) == LC_UUID && len >= 24 {
-                let u = std::slice::from_raw_parts(cmd.add(8), 16);
-                let hex: String = u.iter().map(|b| format!("{b:02X}")).collect();
-                return format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+                return uuid_text(&*(cmd.add(8) as *const [u8; 16]));
             }
             at += len;
         }
@@ -340,13 +375,61 @@ fn macho_uuid(header: *const u8) -> String {
     String::new()
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-fn macho_uuid(_: *const u8) -> String {
-    String::new() // shortcut: ELF build ids are not sent; add them when Linux symbol tables are uploaded.
+/// The GNU build id in a loaded 64-bit ELF image's PT_NOTE (NT_GNU_BUILD_ID), as `le_guid_text`.
+/// Only plain reads of memory the loader already mapped: no lock, no system call.
+#[cfg(target_os = "linux")]
+fn image_id(header: *const u8) -> String {
+    const PT_LOAD: u32 = 1;
+    const PT_NOTE: u32 = 4;
+    const NT_GNU_BUILD_ID: u32 = 3;
+    let r16 = |p: *const u8| unsafe { (p as *const u16).read_unaligned() } as usize;
+    let r32 = |p: *const u8| unsafe { (p as *const u32).read_unaligned() };
+    let r64 = |p: *const u8| unsafe { (p as *const u64).read_unaligned() } as usize;
+    // SAFETY: `header` is dladdr's fbase, the start of the image's first mapping, which holds the ELF
+    // header and (from file offset 0) the program headers and notes. Every read is checked to stay
+    // inside that segment's file size.
+    unsafe {
+        if std::slice::from_raw_parts(header, 6) != b"\x7fELF\x02\x01" {
+            return String::new(); // 64-bit little-endian only
+        }
+        let (phoff, phentsize, phnum) = (r64(header.add(32)), r16(header.add(54)), r16(header.add(56)));
+        if phentsize < 56 || phoff < 64 || phoff + phnum * phentsize > 4096 {
+            return String::new(); // the program headers sit in the first page in every linker's output
+        }
+        let ph = |i: usize| header.add(phoff + i * phentsize);
+        let Some(first) = (0..phnum).map(ph).find(|&p| r32(p) == PT_LOAD && r64(p.add(8)) == 0) else { return String::new() };
+        let mapped = r64(first.add(32)); // p_filesz of the segment that starts at `header`
+        if mapped < phoff + phnum * phentsize {
+            return String::new();
+        }
+        for p in (0..phnum).map(ph).filter(|&p| r32(p) == PT_NOTE) {
+            let (mut at, end) = (r64(p.add(8)), r64(p.add(8)).saturating_add(r64(p.add(32))));
+            if end > mapped {
+                continue;
+            }
+            while at + 12 <= end {
+                let (namesz, descsz, kind) = (r32(header.add(at)) as usize, r32(header.add(at + 4)) as usize, r32(header.add(at + 8)));
+                let desc = at + 12 + namesz.next_multiple_of(4);
+                if desc + descsz > end {
+                    break;
+                }
+                if kind == NT_GNU_BUILD_ID && namesz == 4 && std::slice::from_raw_parts(header.add(at + 12), 4) == b"GNU\0" {
+                    return le_guid_text(std::slice::from_raw_parts(header.add(desc), descsz));
+                }
+                at = desc + descsz.next_multiple_of(4);
+            }
+        }
+    }
+    String::new()
+}
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+fn image_id(_: *const u8) -> String {
+    String::new()
 }
 
 #[cfg(unix)]
-fn frame(ip: usize, _base: Option<usize>) -> Frame {
+fn frame(ip: usize, _base: Option<usize>, ids: &mut Vec<(usize, String)>) -> Frame {
     #[repr(C)]
     struct DlInfo {
         fname: *const std::ffi::c_char,
@@ -373,13 +456,86 @@ fn frame(ip: usize, _base: Option<usize>) -> Frame {
         let raw = unsafe { std::ffi::CStr::from_ptr(info.sname) }.to_bytes();
         format!("{:#}", backtrace::SymbolName::new(raw)).chars().take(STR_MAX).collect()
     };
-    Frame { image, offset: format!("{:#x}", ip - info.fbase as usize), debug_id: macho_uuid(info.fbase), symbol }
+    Frame { image, offset: format!("{:#x}", ip - info.fbase as usize), debug_id: image_id_once(ids, info.fbase), symbol }
 }
 
-// shortcut: Windows frames carry no binary name; add GetModuleFileNameW with the Windows crash step.
-#[cfg(not(unix))]
-fn frame(ip: usize, base: Option<usize>) -> Frame {
+/// The PDB GUID in a loaded PE image's CodeView (RSDS) debug record, as `le_guid_text`. The PDB age is
+/// left out: the server's id has no room for it, and a clean release link writes a new GUID anyway.
+/// A binary linked without `/DEBUG` (Rust's `strip = "symbols"` or `"debuginfo"`) has no record.
+#[cfg(windows)]
+fn image_id(base: *const u8) -> String {
+    const IMAGE_DIRECTORY_ENTRY_DEBUG: usize = 6;
+    const IMAGE_DEBUG_TYPE_CODEVIEW: u32 = 2;
+    const RSDS: u32 = u32::from_le_bytes(*b"RSDS");
+    let r16 = |p: *const u8| unsafe { (p as *const u16).read_unaligned() };
+    let r32 = |p: *const u8| unsafe { (p as *const u32).read_unaligned() };
+    // SAFETY: `base` is the module handle, the mapped image's DOS header; the loader maps the headers
+    // and every RVA below as one image, and each RVA is checked to be non-zero and inside SizeOfImage.
+    unsafe {
+        if r16(base) != 0x5a4d {
+            return String::new(); // "MZ"
+        }
+        let nt = base.add(r32(base.add(0x3c)) as usize);
+        if r32(nt) != 0x4550 {
+            return String::new(); // "PE\0\0"
+        }
+        let opt = nt.add(24);
+        let (size_of_image, dirs) = match r16(opt) {
+            0x20b => (r32(opt.add(56)), opt.add(112)), // PE32+
+            0x10b => (r32(opt.add(56)), opt.add(96)),  // PE32
+            _ => return String::new(),
+        };
+        if (r32(dirs.sub(4)) as usize) <= IMAGE_DIRECTORY_ENTRY_DEBUG {
+            return String::new();
+        }
+        let inside = |rva: u32, len: u32| rva != 0 && rva.checked_add(len).is_some_and(|end| end <= size_of_image);
+        let (rva, size) = (r32(dirs.add(8 * IMAGE_DIRECTORY_ENTRY_DEBUG)), r32(dirs.add(8 * IMAGE_DIRECTORY_ENTRY_DEBUG + 4)));
+        if !inside(rva, size) {
+            return String::new();
+        }
+        for i in 0..(size / 28) as usize {
+            let d = base.add(rva as usize + i * 28);
+            let (kind, len, data) = (r32(d.add(12)), r32(d.add(16)), r32(d.add(20)));
+            if kind == IMAGE_DEBUG_TYPE_CODEVIEW && len >= 24 && inside(data, len) && r32(base.add(data as usize)) == RSDS {
+                return le_guid_text(std::slice::from_raw_parts(base.add(data as usize + 4), 16));
+            }
+        }
+    }
+    String::new()
+}
+
+/// Windows: the module that holds the address (its file name, base, and PDB GUID). No symbol name: a
+/// release binary exports almost none.
+#[cfg(windows)]
+fn frame(ip: usize, _base: Option<usize>, ids: &mut Vec<(usize, String)>) -> Frame {
+    const FROM_ADDRESS: u32 = 0x4;
+    const UNCHANGED_REFCOUNT: u32 = 0x2;
+    extern "system" {
+        fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *const u8) -> i32;
+        fn GetModuleFileNameW(module: *const u8, name: *mut u16, size: u32) -> u32;
+    }
+    let mut module: *const u8 = std::ptr::null();
+    // SAFETY: with FROM_ADDRESS the name argument is read as an address inside a module; the handle is
+    // borrowed (no ref count change) and only used while the module stays loaded during this report.
+    if unsafe { GetModuleHandleExW(FROM_ADDRESS | UNCHANGED_REFCOUNT, ip as *const u16, &mut module) } == 0 || module.is_null() {
+        return Frame { image: String::new(), offset: format!("{ip:#x}"), debug_id: String::new(), symbol: String::new() };
+    }
+    let mut buf = [0u16; 1024];
+    // SAFETY: writes at most buf.len() UTF-16 units into buf and returns how many.
+    let n = unsafe { GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let path = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+    let image = path.rsplit(['/', '\\']).next().unwrap_or("").chars().take(STR_MAX).collect();
+    Frame { image, offset: format!("{:#x}", ip - module as usize), debug_id: image_id_once(ids, module), symbol: String::new() }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn frame(ip: usize, base: Option<usize>, _: &mut Vec<(usize, String)>) -> Frame {
     Frame { image: String::new(), offset: format!("{:#x}", base.map_or(ip, |b| ip - b)), debug_id: String::new(), symbol: String::new() }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn image_id(_: *const u8) -> String {
+    String::new()
 }
 
 #[cfg(test)]
@@ -451,12 +607,30 @@ mod tests {
         // The first frame is the faulting write in this test binary, not the handler or _sigtramp.
         assert_eq!(r.frames[0].image, exe.file_name().unwrap().to_string_lossy());
         assert!(r.frames.iter().all(|f| f.symbol != "_sigtramp" && f.symbol != "__restore_rt"), "{:?}", r.frames);
-        if cfg!(target_os = "macos") {
-            let id = &r.frames[0].debug_id;
+        let id = &r.frames[0].debug_id;
+        if cfg!(any(target_os = "macos", target_os = "linux")) {
             assert!(id.len() == 36 && id.chars().filter(|&c| c == '-').count() == 4, "{id}");
+        }
+        // Linux: the same id the build id gives with the Breakpad rule, read from the file by readelf.
+        if cfg!(target_os = "linux") {
+            let out = std::process::Command::new("readelf").arg("-n").arg(&exe).output().expect("readelf (binutils)");
+            let text = String::from_utf8_lossy(&out.stdout);
+            let hex = text.lines().find_map(|l| l.trim().strip_prefix("Build ID: ")).expect("readelf shows a build id");
+            let bytes: Vec<u8> = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap()).collect();
+            assert_eq!(*id, le_guid_text(&bytes));
+        }
+        if cfg!(target_os = "macos") {
             assert!(r.frames[0].symbol.ends_with("signal_crash_child"), "{:?}", r.frames[0]);
             assert!(r.frames.iter().any(|f| !f.symbol.is_empty()), "system frames carry names: {:?}", r.frames);
         }
+    }
+
+    #[test]
+    fn build_id_uses_the_breakpad_rule() {
+        // Sentry's documented example: ELF build id b5381a45... is debug id 451a38b5-0679-79d2-0738-22a5ceb24c4b.
+        let build_id = [0xb5, 0x38, 0x1a, 0x45, 0x79, 0x06, 0xd2, 0x79, 0x07, 0x38, 0x22, 0xa5, 0xce, 0xb2, 0x4c, 0x4b, 0xfe, 0xf9, 0x4d, 0xdb];
+        assert_eq!(le_guid_text(&build_id), "451A38B5-0679-79D2-0738-22A5CEB24C4B");
+        assert_eq!(le_guid_text(&[1, 2]), "00000201-0000-0000-0000-000000000000"); // short ids are zero-padded
     }
 
     #[test]

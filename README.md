@@ -19,7 +19,7 @@ in your binary. Check: `samples/feedback-only` links only `feedback`; its releas
 `/ic/v1/ping` or `/ic/v1/crash` string and no `usage` or `crash` symbol.
 
 ```toml
-indiecrumb = { git = "https://github.com/samhqapp/indiecrumb-rs", tag = "v0.4.0", features = ["feedback", "ureq"] }
+indiecrumb = { git = "https://github.com/samhqapp/indiecrumb-rs", tag = "v0.4.1", features = ["feedback", "ureq"] }
 ```
 
 Leave `ureq` off to pass your own HTTP client: implement `Transport::post` (one blocking POST).
@@ -140,7 +140,7 @@ At most 64 KB, 200 frames, strings at most 256 characters. The server rejects un
 | `file`, `line` | where it panicked; an absolute path keeps only its last three parts (`ureq-3.4.2/src/lib.rs`) |
 | `time` | Unix seconds of the crash |
 | `version`, `build`, `os`, `os_major`, `arch` | as in the ping |
-| `frames` | up to 200 `{image, offset, debug_id?, symbol?}`: the binary's file name only, the hex offset from its load address, the binary's Mach-O UUID (macOS) so the server can use the release's symbol table, and the nearest name the loader knows. A signal's stack starts at the faulting instruction, without the handler's own frames |
+| `frames` | up to 200 `{image, offset, debug_id?, symbol?}`: the binary's file name only, the hex offset from its load address, the binary's id (macOS Mach-O UUID, Linux GNU build id, Windows PDB GUID, all as `8-4-4-4-12` hex) so the server can use the release's symbol table, and the nearest name the loader knows. A signal's stack starts at the faulting instruction, without the handler's own frames |
 
 ## Tests
 
