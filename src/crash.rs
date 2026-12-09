@@ -23,6 +23,14 @@ pub struct Frame {
     pub image: String,
     /// `0x`-hex offset from the binary's load address.
     pub offset: String,
+    /// The binary's Mach-O UUID (macOS), such as `8C4E2A10-1B2C-3D4E-5F60-718293A4B5C6`: the server finds
+    /// the release's symbol table by it. Empty elsewhere.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub debug_id: String,
+    /// The nearest symbol the loader knows (dladdr), Rust names demangled. A stripped binary exports
+    /// almost none, so this mostly names system frames; the server's symbol table wins when it has one.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub symbol: String,
 }
 
 /// Exactly the JSON body that is sent.
@@ -59,7 +67,7 @@ impl Client {
                     .or_else(|| info.payload().downcast_ref::<String>().cloned())
                     .unwrap_or_default();
                 let (file, line) = info.location().map(|l| (l.file().to_string(), l.line())).unwrap_or_default();
-                let r = report(&message, &file, line, &version, &build, frames());
+                let r = report(&message, &file, line, &version, &build, frames(None));
                 write_spool(&dir, &r);
                 PANIC_SAVED.store(true, Ordering::SeqCst);
             }
@@ -183,7 +191,7 @@ mod fatal {
         }
     }
 
-    extern "C" fn handler(sig: i32, _: *mut libc::siginfo_t, _: *mut libc::c_void) {
+    extern "C" fn handler(sig: i32, _: *mut libc::siginfo_t, uc: *mut libc::c_void) {
         static ONCE: AtomicBool = AtomicBool::new(false);
         // Only the first fault saves; a fault while saving, or on a second thread, just ends.
         if !ONCE.swap(true, Ordering::SeqCst) && !(sig == libc::SIGABRT && PANIC_SAVED.load(Ordering::SeqCst)) {
@@ -191,13 +199,34 @@ mod fatal {
                 let name = SIGNALS.iter().find(|(s, _)| *s == sig).map_or("signal", |(_, n)| n);
                 // shortcut: the report allocates, which is not async-signal-safe; a crash inside the
                 // allocator can lose the file (the process still ends without the OS dialog).
-                let mut r = report(name, "", 0, &c.version, &c.build, frames());
+                let mut r = report(name, "", 0, &c.version, &c.build, frames(fault_pc(uc)));
                 r.kind = "crash".into(); // the server's native-crash kind: no file or line, the signal name and frames
                 write_spool(&c.dir, &r);
             }
         }
         // SAFETY: _exit is async-signal-safe and never returns.
         unsafe { libc::_exit(128 + sig) }
+    }
+
+    /// The instruction that faulted, read from the signal's saved registers (None where not wired up).
+    #[allow(unreachable_code, unused_variables)]
+    fn fault_pc(uc: *mut libc::c_void) -> Option<usize> {
+        let uc = uc as *const libc::ucontext_t;
+        if uc.is_null() {
+            return None;
+        }
+        // SAFETY: the kernel passes a valid ucontext_t to an SA_SIGINFO handler; mcontext is checked for null.
+        unsafe {
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            return (*uc).uc_mcontext.as_ref().map(|m| m.__ss.__pc as usize);
+            #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+            return (*uc).uc_mcontext.as_ref().map(|m| m.__ss.__rip as usize);
+            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            return Some((*uc).uc_mcontext.gregs[libc::REG_RIP as usize] as usize);
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            return Some((*uc).uc_mcontext.pc as usize);
+        }
+        None
     }
 }
 
@@ -262,14 +291,58 @@ fn write_spool(dir: &std::path::Path, r: &CrashReport) {
     }
 }
 
-/// The current stack as (binary name, offset) pairs.
-fn frames() -> Vec<Frame> {
-    let mut out = vec![];
+/// The current stack. With `fault`, the stack starts at that instruction, so the signal handler's own
+/// frames and `_sigtramp` are left out; when no frame matches it, every frame is kept.
+fn frames(fault: Option<usize>) -> Vec<Frame> {
+    let mut ips = vec![];
     backtrace::trace(|f| {
-        out.push(frame(f.ip() as usize, f.module_base_address().map(|b| b as usize)));
-        out.len() < MAX_FRAMES
+        ips.push((f.ip() as usize, f.module_base_address().map(|b| b as usize)));
+        ips.len() < MAX_FRAMES + 64
     });
-    out
+    // The unwound frame below _sigtramp can sit a few instructions off the faulting one (8 bytes on macOS
+    // arm64), so match it within 64 bytes, then report the exact faulting address in its place.
+    if let Some((pc, i)) = fault.and_then(|pc| ips.iter().position(|&(ip, _)| ip.abs_diff(pc) <= 64).map(|i| (pc, i))) {
+        ips.drain(..i);
+        ips[0].0 = pc;
+    }
+    ips.iter().take(MAX_FRAMES).map(|&(ip, base)| frame(ip, base)).collect()
+}
+
+/// The UUID in a loaded Mach-O image's LC_UUID load command, as `XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX`.
+/// Only plain reads of memory the loader already mapped: no lock, no system call.
+#[cfg(target_os = "macos")]
+fn macho_uuid(header: *const u8) -> String {
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
+    const LC_UUID: u32 = 0x1b;
+    let read = |p: *const u8| unsafe { (p as *const u32).read_unaligned() };
+    // SAFETY: `header` is dladdr's fbase, the image's mach_header_64; its load commands follow it in
+    // mapped memory, and every read stays inside sizeofcmds.
+    unsafe {
+        if read(header) != MH_MAGIC_64 {
+            return String::new();
+        }
+        let (ncmds, size) = (read(header.add(16)), read(header.add(20)) as usize);
+        let mut at = 0usize;
+        for _ in 0..ncmds {
+            let cmd = header.add(32 + at);
+            let len = read(cmd.add(4)) as usize;
+            if len < 8 || at + len > size {
+                break;
+            }
+            if read(cmd) == LC_UUID && len >= 24 {
+                let u = std::slice::from_raw_parts(cmd.add(8), 16);
+                let hex: String = u.iter().map(|b| format!("{b:02X}")).collect();
+                return format!("{}-{}-{}-{}-{}", &hex[..8], &hex[8..12], &hex[12..16], &hex[16..20], &hex[20..]);
+            }
+            at += len;
+        }
+    }
+    String::new()
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn macho_uuid(_: *const u8) -> String {
+    String::new() // shortcut: ELF build ids are not sent; add them when Linux symbol tables are uploaded.
 }
 
 #[cfg(unix)]
@@ -288,17 +361,25 @@ fn frame(ip: usize, _base: Option<usize>) -> Frame {
     // SAFETY: dladdr only reads the address and fills the struct; fname is a NUL-terminated C string or null.
     let found = unsafe { dladdr(ip as *const u8, &mut info) } != 0 && !info.fbase.is_null();
     if !found {
-        return Frame { image: String::new(), offset: format!("{ip:#x}") };
+        return Frame { image: String::new(), offset: format!("{ip:#x}"), debug_id: String::new(), symbol: String::new() };
     }
     let path = if info.fname.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(info.fname) }.to_string_lossy().to_string() };
     let image = path.rsplit(['/', '\\']).next().unwrap_or("").chars().take(STR_MAX).collect();
-    Frame { image, offset: format!("{:#x}", ip - info.fbase as usize) }
+    // The image header itself (`__mh_execute_header` in a stripped app) names nothing; skip it.
+    let symbol = if info.sname.is_null() || info.saddr == info.fbase {
+        String::new()
+    } else {
+        // SAFETY: a non-null sname is a NUL-terminated C string owned by the loader.
+        let raw = unsafe { std::ffi::CStr::from_ptr(info.sname) }.to_bytes();
+        format!("{:#}", backtrace::SymbolName::new(raw)).chars().take(STR_MAX).collect()
+    };
+    Frame { image, offset: format!("{:#x}", ip - info.fbase as usize), debug_id: macho_uuid(info.fbase), symbol }
 }
 
 // shortcut: Windows frames carry no binary name; add GetModuleFileNameW with the Windows crash step.
 #[cfg(not(unix))]
 fn frame(ip: usize, base: Option<usize>) -> Frame {
-    Frame { image: String::new(), offset: format!("{:#x}", base.map_or(ip, |b| ip - b)) }
+    Frame { image: String::new(), offset: format!("{:#x}", base.map_or(ip, |b| ip - b)), debug_id: String::new(), symbol: String::new() }
 }
 
 #[cfg(test)]
@@ -340,6 +421,42 @@ mod tests {
         let mut keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
         keys.sort();
         assert_eq!(keys, ["arch", "build", "file", "frames", "kind", "line", "message", "os", "os_major", "time", "version"]);
+    }
+
+    /// Runs only inside the child process `signal_crash_starts_at_the_fault` starts.
+    #[test]
+    fn signal_crash_child() {
+        let Some(dir) = std::env::var_os("IC_CRASH_CHILD") else { return };
+        client(std::path::Path::new(&dir), &Mock::default()).install_panic_hook();
+        // SAFETY: not safe on purpose: the fault is what this test reports.
+        unsafe { std::ptr::null_mut::<u8>().write_volatile(1) }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signal_crash_starts_at_the_fault() {
+        let d = tempdir("signal");
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["crash::tests::signal_crash_child", "--exact", "--test-threads=1"])
+            .env("IC_CRASH_CHILD", &d)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(!status.success());
+        let p = client(&d, &Mock::default()).pending_crashes();
+        assert_eq!(p.len(), 1);
+        let (r, exe) = (&p[0], std::env::current_exe().unwrap());
+        assert_eq!(r.kind, "crash");
+        assert!(r.message == "SIGSEGV" || r.message == "SIGBUS", "{}", r.message);
+        // The first frame is the faulting write in this test binary, not the handler or _sigtramp.
+        assert_eq!(r.frames[0].image, exe.file_name().unwrap().to_string_lossy());
+        assert!(r.frames.iter().all(|f| f.symbol != "_sigtramp" && f.symbol != "__restore_rt"), "{:?}", r.frames);
+        if cfg!(target_os = "macos") {
+            let id = &r.frames[0].debug_id;
+            assert!(id.len() == 36 && id.chars().filter(|&c| c == '-').count() == 4, "{id}");
+            assert!(r.frames[0].symbol.ends_with("signal_crash_child"), "{:?}", r.frames[0]);
+            assert!(r.frames.iter().any(|f| !f.symbol.is_empty()), "system frames carry names: {:?}", r.frames);
+        }
     }
 
     #[test]
