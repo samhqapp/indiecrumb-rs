@@ -385,9 +385,10 @@ fn image_id(header: *const u8) -> String {
     let r16 = |p: *const u8| unsafe { (p as *const u16).read_unaligned() } as usize;
     let r32 = |p: *const u8| unsafe { (p as *const u32).read_unaligned() };
     let r64 = |p: *const u8| unsafe { (p as *const u64).read_unaligned() } as usize;
-    // SAFETY: `header` is dladdr's fbase, the start of the image's first mapping, which holds the ELF
-    // header and (from file offset 0) the program headers and notes. Every read is checked to stay
-    // inside that segment's file size.
+    // SAFETY: `header` is dladdr's fbase, where the loader mapped the segment that starts at file offset
+    // 0 (the ELF header and, in the first page, the program headers). A note is read by its virtual
+    // address, since patchelf (AppImage tools) moves notes into a new segment; every read is checked
+    // to stay inside a loaded segment's file size.
     unsafe {
         if std::slice::from_raw_parts(header, 6) != b"\x7fELF\x02\x01" {
             return String::new(); // 64-bit little-endian only
@@ -397,16 +398,15 @@ fn image_id(header: *const u8) -> String {
             return String::new(); // the program headers sit in the first page in every linker's output
         }
         let ph = |i: usize| header.add(phoff + i * phentsize);
-        let Some(first) = (0..phnum).map(ph).find(|&p| r32(p) == PT_LOAD && r64(p.add(8)) == 0) else { return String::new() };
-        let mapped = r64(first.add(32)); // p_filesz of the segment that starts at `header`
-        if mapped < phoff + phnum * phentsize {
-            return String::new();
-        }
+        let loads = || (0..phnum).map(ph).filter(|&p| r32(p) == PT_LOAD);
+        let Some(base) = loads().find(|&p| r64(p.add(8)) == 0).map(|p| r64(p.add(16))) else { return String::new() };
+        let loaded = |vaddr: usize, len: usize| loads().any(|p| r64(p.add(16)) <= vaddr && vaddr.saturating_add(len) <= r64(p.add(16)) + r64(p.add(32)));
         for p in (0..phnum).map(ph).filter(|&p| r32(p) == PT_NOTE) {
-            let (mut at, end) = (r64(p.add(8)), r64(p.add(8)).saturating_add(r64(p.add(32))));
-            if end > mapped {
+            let (vaddr, len) = (r64(p.add(16)), r64(p.add(32)));
+            if vaddr < base || !loaded(vaddr, len) {
                 continue;
             }
+            let (mut at, end) = (vaddr - base, vaddr - base + len);
             while at + 12 <= end {
                 let (namesz, descsz, kind) = (r32(header.add(at)) as usize, r32(header.add(at + 4)) as usize, r32(header.add(at + 8)));
                 let desc = at + 12 + namesz.next_multiple_of(4);
